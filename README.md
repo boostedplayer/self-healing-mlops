@@ -30,11 +30,4 @@ This pipeline automatically detects data drift, iterates on candidate models usi
    Pauses execution and persists the workflow interrupt state in PostgreSQL, waiting for a human reviewer to inspect the results:
    - **Approved:** Resumes the workflow, promotes the Challenger to the `@champion` alias in MLflow, and ends.
    - **Rejected:** Discards the Challenger, retains the current Champion, and ends.
-```[cite: 1]
-
-### Key Architectural Highlights to Mention
-If you have a "Features" or "Tech Stack" section in your README, this diagram also highlights a few strong engineering choices worth calling out:
-* **Self-healing loop:** Capped at 3 iterations to prevent infinite LLM/compute loops[cite: 1].
-* **Execution safety:** Running the trainer with `--network none` mitigates risks from LLM-generated training code[cite: 1].
-* **Stateful persistence:** Saving the HITL interrupt in Postgres means the pipeline can pause indefinitely for human review without holding active memory[cite: 1].
-* **Model registry governance:** Uses MLflow aliases (`@champion`) for clean, atomic model promotion[cite: 1].
+```
