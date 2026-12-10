@@ -30,4 +30,4 @@ This pipeline automatically detects data drift, iterates on candidate models usi
    Pauses execution and persists the workflow interrupt state in PostgreSQL, waiting for a human reviewer to inspect the results:
    - **Approved:** Resumes the workflow, promotes the Challenger to the `@champion` alias in MLflow, and ends.
    - **Rejected:** Discards the Challenger, retains the current Champion, and ends.
-```
+
