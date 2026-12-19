@@ -32,7 +32,7 @@ from src.sandbox.executor import run_in_sandbox
 
 load_dotenv()
 
-MIN_FI_IMPROVEMENT = 0.02
+MIN_F1_IMPROVEMENT = 0.02
 
 def _get_llm(temperature:float = 0.2)->ChatGroq:
     return ChatGroq(
@@ -149,3 +149,218 @@ def experiment_planner_node(state:AgentState,config:RunnableConfig)-> dict[str,A
         "iteration": next_iter,
         "current_plan": plan.model_dump(),
     }
+
+async def sandboxed_trainer_node(state: AgentState, config: RunnableConfig) -> dict[str,Any]:
+    iteration = state['iteration']
+    plan = state['current_plan']
+    _emit_log(config, f"\n[Node 3: Sandboxed Trainer] Launching --network none Docker container (Iter {iteration})..." f"\n[Node 3: Sandboxed Trainer] Launching --network none Docker container (Iter {iteration})...")
+
+    sandbox_res = await asyncio.to_thread(
+        run_in_sandbox,
+        training_code=plan["training_code"],
+        data_dir=DATA_DIR,
+        timeout_sec=120,
+        log_callback=lambda line:_emit_log(config,f"[sandbox]{line}"),
+    )
+    mlflow_run_id = None
+    mlflow.set_tracking_uri(os.getenv("MLFLOW_TRACKING_URI","http://localhost:5000"))
+    mlflow.set_experiment(EXPERIMENT_NAME)
+
+    with mlflow.start_run(run_name=f"agent_challenger_iter_{iteration}_{plan['model_family']}") as run:
+        mlflow_run_id = run.info.run_id
+        mlflow.log_params({
+            "iteration":iteration,
+            "model_family":plan['model_family'],
+            "sandbox_run_id":sandbox_res.run_id,
+            "duration_sec":sandbox_res.duration_sec,
+        })
+        mlflow.log_text(plan["training_code"],"generated_train.py")
+
+        if sandbox_res.success and sandbox_res.metrics:
+            numeric_metrics = {
+                k: float(v) for k, v in sandbox_res.metrics.items() if isinstance(v,(int,float)) 
+            }
+            mlflow.log_metrics(numeric_metrics)
+            if sandbox_res.model_path and sandbox_res.model_path.exists():
+                mlflow.log_artifact(str(sandbox_res.model_path),artifact_path="sandbox_model")
+            return {
+                "last_sandbox_result":{
+                    "sandbox_run_id":sandbox_res.run_id,
+                    "success":sandbox_res.success,
+                    "duration_sec":sandbox_res.duration_sec,
+                    "metrics":sandbox_res.metrics,
+                    "model_path":str(sandbox_res.model_path) if sandbox_res.model_path else None,
+                    "error":sandbox_res.error,
+                    "tail_logs":sandbox_res.logs[-15:],
+                    "mlflow_run_id":mlflow_run_id,
+                }
+            }
+
+def evaluator_critic_node(state: AgentState, config:RunnableConfig) -> dict[str,Any]:
+        iteration = state['iteration']
+        champion_f1 = state['champion_f1']
+        plan = state['current_plan']
+        res = state['last_sandbox_resut']
+        history = list(state.get("experiment_history",[]))
+        best_attempt = state.get("best_attempt")
+
+        _emit_log(config, f"\n[Node 4: Evaluator & Critic] Evaluating Iteration {iteration}...")
+
+        challenger_f1 = None
+        challenger_auc = None
+        beats_champion = False
+
+        if not res["success"]:
+            feedback = f"sandbox execution failed :{res['error']}. last logs: {res['tail_logs'][-5:]}"
+            _emit_log(config, f"[Evaluator] Sandbox Failed: {res['error']}")
+        else:
+            challenger_f1 = float(res["metrics"].get("drifted_val_f1", 0.0))
+            challenger_auc = float(res["metrics"].get("drifted_val_roc_auc", 0.0))
+            lift = round(challenger_f1 - champion_f1, 4)
+
+            if challenger_f1 >= champion_f1 + MIN_F1_IMPROVEMENT:
+                beats_champion = True
+                feedback = (
+                    f"SUCCESS! Challenger F1 ({challenger_f1:.4f}) beat Champion F1 ({champion_f1:.4f}) "
+                    f"by +{lift:.4f} (threshold +{MIN_F1_IMPROVEMENT}). Ready for HITL approval."
+                )
+                _emit_log(config, f"[Evaluator] {feedback}")
+            else:
+                feedback = (
+                    f"Challenger F1 ({challenger_f1:.4f}) did not beat Champion ({champion_f1:.4f}) by "
+                    f"+{MIN_F1_IMPROVEMENT} (lift: {lift:+.4f}). Try a different model family, regularization, "
+                    f"or interaction features between transaction_velocity_24h and foreign_tx_ratio."
+                )
+                _emit_log(config, f"[Evaluator]{feedback}")
+ 
+        attempt_record = {
+            "iteration": iteration,
+            "model_family": plan["model_family"],
+            "hypothesis": plan["hypothesis"],
+            "feature_engineering": plan["feature_engineering_notes"],
+            "sandbox_success": res["success"],
+            "drifted_val_f1": challenger_f1,
+            "drifted_val_roc_auc": challenger_auc,
+            "mlflow_run_id": res["mlflow_run_id"],
+            "model_path": res["model_path"],
+            "critic_feedback": feedback,
+        }
+        history.append(attempt_record)
+
+        if challenger_f1 is not None:
+            if best_attempt is None or challenger_f1 > (best_attempt.get("drifted_val_f1") or 0.0):
+                best_attempt = attempt_record
+
+        updates: dict[str, Any] = {
+            "experiment_history": history,
+            "best_attempt": best_attempt,
+            "challenger_beats_champion": beats_champion,
+        }
+
+        if not beats_champion and iteration >= state["max_iterations"]:
+            updates["approval_status"] = "NO_IMPROVEMENT"
+            updates["status_message"] = (
+                f"Exhausted {state['max_iterations']} iterations without beating Champion F1 ({champion_f1:.4f})."
+            )
+            _emit_log(config, f"[Evaluator]  {updates['status_message']}")
+
+        return updates
+
+def route_after_evaluation(state:AgentState) ->str:
+    """condition edge: promote to HITL gate, retry loop, or stop."""
+    if state.get("challenger_beats_champion"):
+        return "hitl_approval_gate"
+    if state.get("iteration",0) < state.get("max_iteration",3):
+        return END
+
+def hitl_approval_gate_node(state:AgentState, config: RunnableConfig)-> dict[str,Any]:
+    best = state["best_attempt"]
+    _emit_log(config, "\n[Node 5: HITL Approval Gate] Pausing workflow in PostgreSQL for ml_approver review...")
+
+    human_decision = interrupt({
+        "message":"Challenger model beat production @chammpion human ml_approver sign-off required.",
+        "champion_version": state["champion_version"],
+        "champion_f1":state["champion_f1"],
+        "challenger_f1":best["drifted_val_f1"],
+        "challenger_roc_auc": best["drifted_val_roc_auc"],
+        "f1_lift": round(best["drifted_val_f1"] - state["champion_f1"], 4),
+        "model_family": best["model_family"],
+        "hypothesis": best["hypothesis"],
+        "mlflow_run_id": best["mlflow_run_id"],
+    })
+
+    approved = bool(human_decision.get("approved", False))
+    approver = str(human_decision.get("approver", "unknown_approver"))
+
+    if not approved:
+        msg = f"Promotion REJECTED by {approver}. Keeping @champion v{state['champion_version']}."
+        _emit_log(config, f"[HITL Gate] {msg}")
+        return {
+            "approval_status": "REJECTED",
+            "approver": approver,
+            "status_message": msg,
+        }
+
+    mlflow.set_tracking_uri(os.getenv("MLFLOW_TRACKING_URI", "http://localhost:5000"))
+    mlflow.set_experiment(EXPERIMENT_NAME)
+
+    model_path = Path(best["model_path"])
+    loaded_model = joblib.load(model_path)
+
+    with mlflow.start_run(run_id=best["mlflow_run_id"]):
+        mlflow.set_tag("approved_by", approver)
+        mlflow.sklearn.log_model(
+            sk_model=loaded_model,
+            artifact_path="promoted_model",
+            registered_model_name=MODEL_REGISTRY_NAME,
+        )
+
+    client = MlflowClient()
+    versions = client.search_model_versions(f"name='{MODEL_REGISTRY_NAME}'")
+    new_version = str(max(int(v.version) for v in versions))
+    client.set_registered_model_alias(
+        name=MODEL_REGISTRY_NAME,
+        alias="champion",
+        version=new_version,
+    )
+
+    msg = (
+        f"Promotion APPROVED by {approver}! Model '{MODEL_REGISTRY_NAME}' v{new_version} "
+        f"({best['model_family']}, F1={best['drifted_val_f1']:.4f}) is now @champion!"
+    )
+    _emit_log(config, f"[HITL Gate]  {msg}")
+
+    return {
+        "approval_status": "APPROVED",
+        "approver": approver,
+        "promoted_version": new_version,
+        "status_message": msg,
+    }
+
+
+def build_agent_graph(checkpointer=None):
+    """Compiles the cyclic LangGraph StateGraph with an optional PostgreSQL checkpointer."""
+    builder = StateGraph(AgentState)
+
+    builder.add_node("drift_diagnoser", drift_diagnoser_node)
+    builder.add_node("experiment_planner", experiment_planner_node)
+    builder.add_node("sandboxed_trainer", sandboxed_trainer_node)
+    builder.add_node("evaluator_critic", evaluator_critic_node)
+    builder.add_node("hitl_approval_gate", hitl_approval_gate_node)
+
+    builder.add_edge(START, "drift_diagnoser")
+    builder.add_edge("drift_diagnoser", "experiment_planner")
+    builder.add_edge("experiment_planner", "sandboxed_trainer")
+    builder.add_edge("sandboxed_trainer", "evaluator_critic")
+    builder.add_conditional_edges(
+        "evaluator_critic",
+        route_after_evaluation,
+        {
+            "hitl_approval_gate": "hitl_approval_gate",
+            "experiment_planner": "experiment_planner",
+            END: END,
+        },
+    )
+    builder.add_edge("hitl_approval_gate", END)
+
+    return builder.compile(checkpointer=checkpointer)
